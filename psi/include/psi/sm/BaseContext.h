@@ -3,9 +3,11 @@
 
 #include <deque>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 #ifdef PSI_LOGGER
 #include "psi/logger/Logger.h"
@@ -199,10 +201,12 @@ protected:
         // LOG_TRACE("m_posted: " << m_posted.size() << ", m_deferred: " << m_deferred.size()
         //                        << ", m_queue: " << m_queue.size());
 
-        m_queue.insert(m_queue.begin(), m_posted.begin(), m_posted.end());
+        // Moved, not copied: each queued Func holds a copy of its event, so copying the queues
+        // copied every pending event (a heap allocation each, for events with strings etc.).
+        m_queue.insert(m_queue.begin(), std::make_move_iterator(m_posted.begin()), std::make_move_iterator(m_posted.end()));
         m_posted.clear();
 
-        m_queue.insert(m_queue.end(), m_deferred.begin(), m_deferred.end());
+        m_queue.insert(m_queue.end(), std::make_move_iterator(m_deferred.begin()), std::make_move_iterator(m_deferred.end()));
         m_deferred.clear();
 
         if (m_queue.empty()) {
@@ -211,14 +215,14 @@ protected:
 
         bool transitionFound = false;
         while (!m_queue.empty()) {
-            auto fn = m_queue.front();
+            auto fn = std::move(m_queue.front());
             m_queue.pop_front();
 
             auto rs = fn();
 
             switch (rs) {
             case ProcessResult::DeferredEvent:
-                m_deferred.emplace_back(fn);
+                m_deferred.emplace_back(std::move(fn));
                 // LOG_TRACE("[" << m_state->name() << "] re-defer event. Queue size: " << queueSize());
                 break;
 
@@ -227,7 +231,7 @@ protected:
                 break;
 
             case ProcessResult::PostedEvent:
-                m_posted.emplace_back(fn);
+                m_posted.emplace_back(std::move(fn));
                 // LOG_TRACE("[" << m_state->name() << "] post event. Queue size: " << queueSize());
                 transitionFound = true;
                 break;
