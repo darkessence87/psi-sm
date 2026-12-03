@@ -1,260 +1,272 @@
-
-
 #include "psi/test/TestHelper.h"
+#include "psi/test/psi_mock.h"
 
 #include "psi/sm/BaseContext.h"
 #include "psi/sm/BaseState.h"
 
+#include <deque>
+#include <string>
+#include <vector>
+
 using namespace psi::sm;
 using namespace psi::test;
 
-class BaseContextTests : public Test
-{
-public:
-    struct EvTest {
-        friend bool operator==(const EvTest &, const EvTest &)
-        {
-            return true;
-        }
-    };
+namespace {
 
-    struct ITestState {
-        virtual ~ITestState() = default;
-
-        virtual const std::string &name() const = 0;
-
-        MOCK_METHOD(ProcessResult, react, (const EvTest &), ());
-    };
-
-    struct TestContext : BaseContext<ITestState> {
-    };
-
-    struct TestState1 : BaseState<ITestState> {
-        TestState1()
-            : BaseState<ITestState>("TestState1")
-        {
-        }
-    };
-
-    struct TestState2 : BaseState<ITestState> {
-        TestState2()
-            : BaseState<ITestState>("TestState2")
-        {
-        }
-    };
+struct EvTest {
+    int id = 0;
 };
 
-TEST_F(BaseContextTests, process_event)
+struct ITestState {
+    virtual ~ITestState() = default;
+
+    virtual const std::string &name() const = 0;
+
+    virtual ProcessResult react(const EvTest &) = 0;
+};
+
+/// State whose reactions are scripted by the test: react() returns the queued results in order
+/// (UnconsumedEvent once they run out) and records the ids of the events it got.
+template <const char *Name>
+struct ScriptedState : BaseState<ITestState> {
+    ScriptedState()
+        : BaseState<ITestState>(Name)
+    {
+    }
+
+    ProcessResult react(const EvTest &ev) override
+    {
+        reacted.push_back(ev.id);
+        if (results.empty()) {
+            return ProcessResult::UnconsumedEvent;
+        }
+        const auto rs = results.front();
+        results.pop_front();
+        return rs;
+    }
+
+    std::deque<ProcessResult> results;
+    std::vector<int> reacted;
+};
+
+constexpr char STATE1[] = "TestState1";
+constexpr char STATE2[] = "TestState2";
+using TestState1 = ScriptedState<STATE1>;
+using TestState2 = ScriptedState<STATE2>;
+
+/// Defers every event (a state is created inside transit(), so it cannot be scripted beforehand).
+struct DeferringState : BaseState<ITestState> {
+    DeferringState()
+        : BaseState<ITestState>("DeferringState")
+    {
+    }
+
+    ProcessResult react(const EvTest &ev) override
+    {
+        reacted.push_back(ev.id);
+        return defer_event();
+    }
+
+    std::vector<int> reacted;
+};
+
+/// Context whose process_queue() only counts calls (what the gmock tests expected with
+/// EXPECT_CALL(context, process_queue())), and which exposes its queues.
+struct CountingContext : BaseContext<ITestState> {
+    void process_queue() override
+    {
+        ++processQueueCalls;
+    }
+
+    const std::deque<Func> &deferred() const
+    {
+        return m_deferred;
+    }
+
+    const std::deque<Func> &posted() const
+    {
+        return m_posted;
+    }
+
+    int processQueueCalls = 0;
+};
+
+template <typename State>
+State &currentAs(BaseContext<ITestState> &context)
 {
-    struct TestContext_PartlyMocked : TestContext {
-        MOCK_METHOD(void, process_queue, (), ());
-
-        const std::deque<Func> &deferred()
-        {
-            return m_deferred;
-        }
-
-        const std::deque<Func> &posted()
-        {
-            return m_posted;
-        }
-    };
-    StrictMock<TestContext_PartlyMocked> context;
-
-    {
-        SCOPED_TRACE("// case 1. state not exists");
-
-        EvTest ev;
-        EXPECT_EQ(std::nullopt, context.currentState());
-        context.process_event(ev);
-    }
-
-    {
-        SCOPED_TRACE("// case 2. state exists");
-
-        EXPECT_CALL(context, process_queue());
-        context.transit<StrictMock<TestState1>>();
-
-        EvTest ev;
-        const auto &state = context.currentState();
-        ASSERT_EQ(state.has_value(), true);
-
-        {
-            SCOPED_TRACE("// case 2.1. react result: DeferredEvent");
-
-            EXPECT_CALL(*state.value(), react(ev)).WillOnce(Return(ProcessResult::DeferredEvent));
-            context.process_event(ev);
-            EXPECT_EQ(context.deferred().size(), 1);
-
-            EXPECT_CALL(*state.value(), react(ev)).WillOnce(Return(ProcessResult::UnconsumedEvent));
-            context.deferred().front()();
-        }
-
-        {
-            SCOPED_TRACE("// case 2.2. react result: TransitState");
-
-            EXPECT_CALL(*state.value(), react(ev)).WillOnce(Return(ProcessResult::TransitState));
-            EXPECT_CALL(context, process_queue());
-            context.process_event(ev);
-        }
-
-        {
-            SCOPED_TRACE("// case 2.3. react result: PostedEvent");
-
-            EXPECT_CALL(*state.value(), react(ev)).WillOnce(Return(ProcessResult::PostedEvent));
-            EXPECT_CALL(context, process_queue());
-            context.process_event(ev);
-            EXPECT_EQ(context.posted().size(), 1);
-
-            EXPECT_CALL(*state.value(), react(ev)).WillOnce(Return(ProcessResult::UnconsumedEvent));
-            context.posted().front()();
-        }
-
-        {
-            SCOPED_TRACE("// case 2.4. react result: UnconsumedEvent");
-
-            EXPECT_CALL(*state.value(), react(ev)).WillOnce(Return(ProcessResult::UnconsumedEvent));
-            context.process_event(ev);
-        }
-
-        {
-            SCOPED_TRACE("// case 2.5. react result: DiscardedEvent");
-
-            EXPECT_CALL(*state.value(), react(ev)).WillOnce(Return(ProcessResult::DiscardedEvent));
-            context.process_event(ev);
-        }
-    }
+    return dynamic_cast<State &>(*context.currentState().value());
 }
 
-TEST_F(BaseContextTests, post_event)
+} // namespace
+
+TEST(BaseContextTests, process_event)
 {
-    struct TestContext_PartlyMocked : TestContext {
-        MOCK_METHOD(void, process_queue, (), ());
+    CountingContext context;
 
-        const std::deque<Func> &posted()
-        {
-            return m_posted;
-        }
-    };
-    StrictMock<TestContext_PartlyMocked> context;
+    // case 1. state not exists: nothing happens
+    EXPECT_FALSE(context.currentState().has_value());
+    context.process_event(EvTest {1});
+    EXPECT_EQ(context.processQueueCalls, 0);
 
-    EXPECT_CALL(context, process_queue());
-    context.transit<StrictMock<TestState1>>();
-    const auto &state = context.currentState();
-    ASSERT_EQ(state.has_value(), true);
+    // case 2. state exists
+    context.transit<TestState1>();
+    EXPECT_EQ(context.processQueueCalls, 1);
+    ASSERT_TRUE(context.currentState().has_value());
+    auto &state = currentAs<TestState1>(context);
 
-    EvTest ev;
-    context.post_event(ev);
+    // case 2.1. react result: DeferredEvent -> kept in the deferred queue, re-run later
+    state.results = {ProcessResult::DeferredEvent, ProcessResult::UnconsumedEvent};
+    context.process_event(EvTest {21});
+    EXPECT_EQ(context.deferred().size(), size_t(1));
+    EXPECT_EQ(context.processQueueCalls, 1);
+    context.deferred().front()();
+    EXPECT_EQ(state.reacted, std::vector<int> {21, 21});
 
-    EXPECT_CALL(*state.value(), react(ev)).WillOnce(Return(ProcessResult::UnconsumedEvent));
+    // case 2.2. react result: TransitState -> the queue is processed
+    state.reacted.clear();
+    state.results = {ProcessResult::TransitState};
+    context.process_event(EvTest {22});
+    EXPECT_EQ(context.processQueueCalls, 2);
+    EXPECT_EQ(state.reacted, std::vector<int> {22});
+
+    // case 2.3. react result: PostedEvent -> kept in the posted queue and the queue is processed
+    state.reacted.clear();
+    state.results = {ProcessResult::PostedEvent, ProcessResult::UnconsumedEvent};
+    context.process_event(EvTest {23});
+    EXPECT_EQ(context.processQueueCalls, 3);
+    EXPECT_EQ(context.posted().size(), size_t(1));
     context.posted().front()();
+    EXPECT_EQ(state.reacted, std::vector<int> {23, 23});
+
+    // case 2.4. react result: UnconsumedEvent -> nothing queued, queue not processed
+    state.reacted.clear();
+    state.results = {ProcessResult::UnconsumedEvent};
+    context.process_event(EvTest {24});
+    EXPECT_EQ(context.processQueueCalls, 3);
+    EXPECT_EQ(state.reacted, std::vector<int> {24});
+
+    // case 2.5. react result: DiscardedEvent -> nothing queued, queue not processed
+    state.reacted.clear();
+    state.results = {ProcessResult::DiscardedEvent};
+    context.process_event(EvTest {25});
+    EXPECT_EQ(context.processQueueCalls, 3);
+    EXPECT_EQ(state.reacted, std::vector<int> {25});
+    EXPECT_EQ(context.deferred().size(), size_t(1));
+    EXPECT_EQ(context.posted().size(), size_t(1));
 }
 
-TEST_F(BaseContextTests, transit)
+TEST(BaseContextTests, post_event)
 {
-    struct TestContext_PartlyMocked : TestContext {
-        MOCK_METHOD(void, process_queue, (), ());
-    };
-    StrictMock<TestContext_PartlyMocked> context;
+    CountingContext context;
+    context.transit<TestState1>();
+    EXPECT_EQ(context.processQueueCalls, 1);
+    ASSERT_TRUE(context.currentState().has_value());
+    auto &state = currentAs<TestState1>(context);
 
-    {
-        SCOPED_TRACE("// case 1. no initial state");
+    // posting only queues the event: no reaction, no processing yet
+    context.post_event(EvTest {7});
+    EXPECT_EQ(context.posted().size(), size_t(1));
+    EXPECT_TRUE(state.reacted.empty());
+    EXPECT_EQ(context.processQueueCalls, 1);
 
-        const auto &oldState = context.currentState();
-        ASSERT_EQ(oldState.has_value(), false);
-
-        EXPECT_CALL(context, process_queue());
-        context.transit<TestState1>();
-
-        const auto &newState = context.currentState();
-        ASSERT_EQ(newState.has_value(), true);
-        EXPECT_EQ(newState.value()->name(), "TestState1");
-    }
-
-    {
-        SCOPED_TRACE("// case 2. transit old -> new state");
-
-        const auto &oldState = context.currentState();
-        ASSERT_EQ(oldState.has_value(), true);
-        EXPECT_EQ(oldState.value()->name(), "TestState1");
-
-        EXPECT_CALL(context, process_queue());
-        context.transit<TestState2>();
-
-        const auto &newState = context.currentState();
-        ASSERT_EQ(newState.has_value(), true);
-        EXPECT_EQ(newState.value()->name(), "TestState2");
-    }
+    context.posted().front()();
+    EXPECT_EQ(state.reacted, std::vector<int> {7});
 }
 
-TEST_F(BaseContextTests, process_queue)
+TEST(BaseContextTests, transit)
 {
-    struct TestContext_PartlyMocked : TestContext {
-        void process_queue()
-        {
-            TestContext::process_queue();
-        }
-    };
-    StrictMock<TestContext_PartlyMocked> context;
+    CountingContext context;
 
-    {
-        SCOPED_TRACE("// case 1. queue is empty");
+    // case 1. no initial state
+    EXPECT_FALSE(context.currentState().has_value());
+    context.transit<TestState1>();
+    EXPECT_EQ(context.processQueueCalls, 1);
+    ASSERT_TRUE(context.currentState().has_value());
+    EXPECT_EQ(context.currentState().value()->name(), std::string("TestState1"));
 
-        context.process_queue();
-    }
-
-    {
-        SCOPED_TRACE("// case 2. transitionFound = false");
-
-        // context.process_queue();
-    }
+    // case 2. transit old -> new state
+    context.transit<TestState2>();
+    EXPECT_EQ(context.processQueueCalls, 2);
+    ASSERT_TRUE(context.currentState().has_value());
+    EXPECT_EQ(context.currentState().value()->name(), std::string("TestState2"));
 }
-// virtual void process_queue()
-//     {
-//         m_queue.insert(m_queue.begin(), m_posted.begin(), m_posted.end());
-//         m_posted.clear();
 
-//         m_queue.insert(m_queue.begin(), m_deferred.begin(), m_deferred.end());
-//         m_deferred.clear();
+// The tests below use the real process_queue().
 
-//         if (m_queue.empty()) {
-//             return;
-//         }
+TEST(BaseContextTests, process_queue_empty)
+{
+    BaseContext<ITestState> context;
+    context.transit<TestState1>(); // processes the (empty) queue
+    EXPECT_TRUE(currentAs<TestState1>(context).reacted.empty());
+}
 
-//         bool transitionFound = false;
-//         while (!m_queue.empty()) {
-//             auto fn = m_queue.front();
-//             m_queue.pop_front();
+TEST(BaseContextTests, process_queue_deferred_event_is_processed_after_transition)
+{
+    BaseContext<ITestState> context;
+    context.transit<TestState1>();
+    currentAs<TestState1>(context).results = {ProcessResult::DeferredEvent, ProcessResult::DeferredEvent};
 
-//             auto rs = fn();
+    context.process_event(EvTest {1});
+    context.process_event(EvTest {2});
+    EXPECT_EQ(currentAs<TestState1>(context).reacted, (std::vector<int> {1, 2}));
 
-//             switch (rs) {
-//             case ProcessResult::DeferredEvent:
-//                 m_deferred.emplace_back(fn);
-//                 LOG_TRACE("[" << m_state->name() << "] re-defer event. Queue size: " << queueSize());
-//                 break;
+    // a new state gets the deferred events, in order
+    context.transit<TestState2>();
+    EXPECT_EQ(currentAs<TestState2>(context).reacted, (std::vector<int> {1, 2}));
+}
 
-//             case ProcessResult::TransitState:
-//                 transitionFound = true;
-//                 break;
+TEST(BaseContextTests, process_queue_redeferred_event_waits_for_next_transition)
+{
+    BaseContext<ITestState> context;
+    context.transit<TestState1>();
+    currentAs<TestState1>(context).results = {ProcessResult::DeferredEvent};
+    context.process_event(EvTest {5});
 
-//             case ProcessResult::PostedEvent:
-//                 m_posted.emplace_back(fn);
-//                 LOG_TRACE("[" << m_state->name() << "] post event. Queue size: " << queueSize());
-//                 transitionFound = true;
-//                 break;
+    // the next state defers it again: it stays queued (tried once per pass)
+    context.transit<DeferringState>();
+    EXPECT_EQ(currentAs<DeferringState>(context).reacted, std::vector<int> {5});
 
-//             case ProcessResult::DiscardedEvent:
-//                 LOG_TRACE("[" << m_state->name() << "] discard event. Queue size: " << queueSize());
-//                 break;
-//             }
+    // the next transition hands it to the new state
+    context.transit<TestState1>();
+    EXPECT_EQ(currentAs<TestState1>(context).reacted, std::vector<int> {5});
+}
 
-//             if (transitionFound) {
-//                 break;
-//             }
-//         }
+TEST(BaseContextTests, process_queue_posted_events_before_deferred)
+{
+    BaseContext<ITestState> context;
+    context.transit<TestState1>();
+    currentAs<TestState1>(context).results = {ProcessResult::DeferredEvent};
+    context.process_event(EvTest {1}); // deferred
+    context.post_event(EvTest {2});    // posted
 
-//         if (transitionFound) {
-//             process_queue();
-//         }
-//     }
+    context.transit<TestState2>();
+    EXPECT_EQ(currentAs<TestState2>(context).reacted, (std::vector<int> {2, 1}));
+}
+
+TEST(BaseContextTests, process_queue_posted_result_requeues_event_after_earlier_posts)
+{
+    BaseContext<ITestState> context;
+    context.transit<TestState1>();
+    auto &state = currentAs<TestState1>(context);
+
+    // event 3 is posted (only queued); event 4 reacts with PostedEvent: it is queued again after 3
+    // and the queue is processed at once: 3, then 4 again
+    state.results = {ProcessResult::PostedEvent, ProcessResult::DiscardedEvent};
+    context.post_event(EvTest {3});
+    context.process_event(EvTest {4});
+    EXPECT_EQ(state.reacted, (std::vector<int> {4, 3, 4}));
+}
+
+TEST(BaseContextTests, process_queue_unconsumed_event_does_not_process_queue)
+{
+    BaseContext<ITestState> context;
+    context.transit<TestState1>();
+    auto &state = currentAs<TestState1>(context);
+
+    context.post_event(EvTest {3});    // stays queued
+    context.process_event(EvTest {4}); // UnconsumedEvent
+    EXPECT_EQ(state.reacted, std::vector<int> {4});
+
+    context.transit<TestState2>(); // processes the queue: the posted event now
+    EXPECT_EQ(currentAs<TestState2>(context).reacted, std::vector<int> {3});
+}
