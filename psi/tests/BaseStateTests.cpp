@@ -5,7 +5,9 @@
 #include "psi/sm/BaseState.h"
 
 #include <deque>
+#include <sstream>
 #include <string>
+#include <utility>
 
 using namespace psi::sm;
 using namespace psi::test;
@@ -146,4 +148,29 @@ TEST(BaseStateTests, post_event)
     state.post_event(EvTestDiscard {});
 
     EXPECT_FALSE(context.posted().empty());
+}
+
+TEST(BaseStateTests, post_event_without_context_does_nothing)
+{
+    TestState state; // not created by a context
+    state.post_event(EvTestDiscard {}); // must not crash; there is no queue to post to
+    EXPECT_EQ(state.name(), std::string("TestState"));
+}
+
+TEST(BaseStateTests, process_result_prints_its_name)
+{
+    const std::pair<ProcessResult, const char *> expected[] = {
+        {ProcessResult::UnknownContext, "UnknownContext"},
+        {ProcessResult::UnknownState, "UnknownState"},
+        {ProcessResult::UnconsumedEvent, "UnconsumedEvent"},
+        {ProcessResult::DeferredEvent, "DeferredEvent"},
+        {ProcessResult::DiscardedEvent, "DiscardedEvent"},
+        {ProcessResult::PostedEvent, "PostedEvent"},
+        {ProcessResult::TransitState, "TransitState"},
+    };
+    for (const auto &[rs, name] : expected) {
+        std::ostringstream os;
+        os << rs;
+        EXPECT_EQ(os.str(), std::string("ProcessResult::") + name + "\n");
+    }
 }

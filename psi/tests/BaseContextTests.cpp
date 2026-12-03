@@ -54,6 +54,24 @@ constexpr char STATE2[] = "TestState2";
 using TestState1 = ScriptedState<STATE1>;
 using TestState2 = ScriptedState<STATE2>;
 
+/// Transits to TestState2 on the event with id TRANSIT_ON, discards every other event.
+struct TransitOnState : BaseState<ITestState> {
+    static constexpr int TRANSIT_ON = 100;
+
+    TransitOnState()
+        : BaseState<ITestState>("TransitOnState")
+    {
+    }
+
+    ProcessResult react(const EvTest &ev) override
+    {
+        reacted.push_back(ev.id);
+        return ev.id == TRANSIT_ON ? transit<TestState2>() : discard_event();
+    }
+
+    std::vector<int> reacted;
+};
+
 /// Defers every event (a state is created inside transit(), so it cannot be scripted beforehand).
 struct DeferringState : BaseState<ITestState> {
     DeferringState()
@@ -269,4 +287,114 @@ TEST(BaseContextTests, process_queue_unconsumed_event_does_not_process_queue)
 
     context.transit<TestState2>(); // processes the queue: the posted event now
     EXPECT_EQ(currentAs<TestState2>(context).reacted, std::vector<int> {3});
+}
+
+TEST(BaseContextTests, process_event_unknown_results_change_nothing)
+{
+    CountingContext context;
+    context.transit<TestState1>();
+    auto &state = currentAs<TestState1>(context);
+
+    // a state may report UnknownState / UnknownContext itself: the event is dropped, nothing queued
+    state.results = {ProcessResult::UnknownContext, ProcessResult::UnknownState};
+    context.process_event(EvTest {1});
+    context.process_event(EvTest {2});
+    EXPECT_EQ(state.reacted, (std::vector<int> {1, 2}));
+    EXPECT_TRUE(context.deferred().empty());
+    EXPECT_TRUE(context.posted().empty());
+    EXPECT_EQ(context.processQueueCalls, 1); // only the transit
+}
+
+
+TEST(BaseContextTests, process_queue_transition_from_a_queued_event_hands_the_rest_to_the_new_state)
+{
+    BaseContext<ITestState> context;
+    context.transit<TestState1>();
+    currentAs<TestState1>(context).results = {ProcessResult::DeferredEvent,
+                                              ProcessResult::DeferredEvent,
+                                              ProcessResult::DeferredEvent};
+    context.process_event(EvTest {1});
+    context.process_event(EvTest {TransitOnState::TRANSIT_ON});
+    context.process_event(EvTest {3});
+
+    // TransitOnState processes the deferred queue: 1 (discarded), TRANSIT_ON (transits). The
+    // transition stops the pass; process_queue() restarts for the new state, which gets what is
+    // left: 3. (transit() of a state calls the context's transit(), which processes the queue
+    // itself; the pass that found the transition then restarts on an empty queue.)
+    context.transit<TransitOnState>();
+    auto &state2 = currentAs<TestState2>(context);
+    EXPECT_EQ(state2.name(), std::string("TestState2"));
+    EXPECT_EQ(state2.reacted, std::vector<int> {3});
+}
+
+namespace {
+
+/// Reacts with PostedEvent the first time it sees the event with id POST_ON, discards otherwise.
+struct PostOnceState : BaseState<ITestState> {
+    static constexpr int POST_ON = 200;
+
+    PostOnceState()
+        : BaseState<ITestState>("PostOnceState")
+    {
+    }
+
+    ProcessResult react(const EvTest &ev) override
+    {
+        reacted.push_back(ev.id);
+        if (ev.id == POST_ON && !posted) {
+            posted = true;
+            return ProcessResult::PostedEvent;
+        }
+        return discard_event();
+    }
+
+    std::vector<int> reacted;
+    bool posted = false;
+};
+
+} // namespace
+
+TEST(BaseContextTests, process_queue_posted_result_from_a_queued_event_requeues_it_first)
+{
+    BaseContext<ITestState> context;
+    context.transit<TestState1>();
+    currentAs<TestState1>(context).results = {ProcessResult::DeferredEvent, ProcessResult::DeferredEvent};
+    context.process_event(EvTest {1});
+    context.process_event(EvTest {PostOnceState::POST_ON});
+
+    // The new state gets the deferred queue [1, POST_ON]: 1 is discarded; POST_ON reacts with
+    // PostedEvent, so it is queued again (posted) and the pass restarts with it first, where it
+    // is discarded. Nothing is left afterwards.
+    context.transit<PostOnceState>();
+    auto &state = currentAs<PostOnceState>(context);
+    EXPECT_EQ(state.reacted, (std::vector<int> {1, PostOnceState::POST_ON, PostOnceState::POST_ON}));
+
+    state.reacted.clear();
+    context.transit<TestState2>();
+    EXPECT_TRUE(currentAs<TestState2>(context).reacted.empty());
+}
+
+TEST(BaseContextTests, process_queue_unknown_results_drop_the_queued_event)
+{
+    BaseContext<ITestState> context;
+    context.transit<TestState1>();
+    auto &state = currentAs<TestState1>(context);
+
+    // 1 and 2 are deferred. 3 reacts with PostedEvent, which processes the queue on this very
+    // state: 3 (posted, first), then 1 and 2. The state reports UnknownState / UnknownContext for
+    // them: they are dropped (neither re-deferred nor posted) and the pass goes on.
+    state.results = {ProcessResult::DeferredEvent,
+                     ProcessResult::DeferredEvent,
+                     ProcessResult::PostedEvent,
+                     ProcessResult::DiscardedEvent,
+                     ProcessResult::UnknownState,
+                     ProcessResult::UnknownContext};
+    context.process_event(EvTest {1});
+    context.process_event(EvTest {2});
+    context.process_event(EvTest {3});
+    EXPECT_EQ(state.reacted, (std::vector<int> {1, 2, 3, 3, 1, 2}));
+
+    // nothing is left in any queue: the next state gets no event
+    context.transit<TestState2>();
+    EXPECT_TRUE(currentAs<TestState2>(context).reacted.empty());
 }
