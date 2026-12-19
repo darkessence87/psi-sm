@@ -5,6 +5,7 @@
 #include "psi/sm/BaseState.h"
 
 #include <deque>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -397,4 +398,232 @@ TEST(BaseContextTests, process_queue_unknown_results_drop_the_queued_event)
     // nothing is left in any queue: the next state gets no event
     context.transit<TestState2>();
     EXPECT_TRUE(currentAs<TestState2>(context).reacted.empty());
+}
+
+namespace {
+
+/// Counts its copies.
+struct EvCounted {
+    EvCounted() = default;
+    EvCounted(const EvCounted &other)
+        : id(other.id)
+    {
+        ++copies;
+    }
+    EvCounted(EvCounted &&) = default;
+
+    int id = 0;
+    static inline int copies = 0;
+};
+
+struct ICountedState {
+    virtual ~ICountedState() = default;
+    virtual const std::string &name() const = 0;
+    virtual ProcessResult react(const EvCounted &) = 0;
+};
+
+/// Defers every event; the test moves on with transit().
+struct CountedDeferring : BaseState<ICountedState> {
+    CountedDeferring()
+        : BaseState<ICountedState>("CountedDeferring")
+    {
+    }
+    ProcessResult react(const EvCounted &ev) override
+    {
+        seen.push_back(ev.id);
+        return defer_event();
+    }
+    static inline std::vector<int> seen;
+};
+
+/// Asks for every event to be posted the first time it sees it, discards it the second time.
+struct CountedPosting : BaseState<ICountedState> {
+    CountedPosting()
+        : BaseState<ICountedState>("CountedPosting")
+    {
+    }
+    ProcessResult react(const EvCounted &ev) override
+    {
+        seen.push_back(ev.id);
+        return seen.size() % 2 ? ProcessResult::PostedEvent : discard_event();
+    }
+    static inline std::vector<int> seen;
+};
+
+struct CountedDiscarding : BaseState<ICountedState> {
+    CountedDiscarding()
+        : BaseState<ICountedState>("CountedDiscarding")
+    {
+    }
+    ProcessResult react(const EvCounted &ev) override
+    {
+        seen.push_back(ev.id);
+        return discard_event();
+    }
+    static inline std::vector<int> seen;
+};
+
+} // namespace
+
+// An event that is put into a queue is copied once, however many times it moves between the queues.
+TEST(BaseContextTests, queued_event_is_copied_once)
+{
+    BaseContext<ICountedState> context;
+    context.transit<CountedDeferring>();
+    CountedDeferring::seen.clear();
+    CountedDiscarding::seen.clear();
+    EvCounted ev;
+    ev.id = 5;
+
+    EvCounted::copies = 0;
+    context.process_event(ev); // deferred
+    EXPECT_EQ(EvCounted::copies, 1);
+
+    context.transit<CountedDeferring>(); // seen again, deferred again
+    context.transit<CountedDeferring>();
+    EXPECT_EQ(EvCounted::copies, 1);
+    EXPECT_EQ(CountedDeferring::seen, (std::vector<int> {5, 5, 5}));
+
+    context.transit<CountedDiscarding>();
+    EXPECT_EQ(EvCounted::copies, 1);
+    EXPECT_EQ(CountedDiscarding::seen, std::vector<int> {5});
+
+    EvCounted::copies = 0;
+    context.post_event(ev);
+    EXPECT_EQ(EvCounted::copies, 1);
+    context.transit<CountedDiscarding>();
+    EXPECT_EQ(EvCounted::copies, 1);
+
+    // a reaction that asks for the event to be posted: one copy as well
+    context.transit<CountedPosting>();
+    CountedPosting::seen.clear();
+    EvCounted::copies = 0;
+    context.process_event(ev);
+    EXPECT_EQ(EvCounted::copies, 1);
+    EXPECT_EQ(CountedPosting::seen, (std::vector<int> {5, 5}));
+}
+
+// Events that stay deferred keep their order through any number of transitions, and the events
+// posted meanwhile go before them.
+TEST(BaseContextTests, deferred_events_keep_their_order_through_transitions)
+{
+    BaseContext<ICountedState> context;
+    context.transit<CountedDeferring>();
+    CountedDeferring::seen.clear();
+    CountedDiscarding::seen.clear();
+    for (int id = 1; id <= 5; ++id) {
+        EvCounted ev;
+        ev.id = id;
+        context.process_event(ev);
+    }
+    CountedDeferring::seen.clear();
+
+    for (int round = 0; round < 3; ++round) {
+        context.transit<CountedDeferring>();
+        EXPECT_EQ(CountedDeferring::seen, (std::vector<int> {1, 2, 3, 4, 5}));
+        CountedDeferring::seen.clear();
+    }
+
+    EvCounted posted;
+    posted.id = 100;
+    context.post_event(posted);
+    posted.id = 101;
+    context.post_event(posted);
+    context.transit<CountedDeferring>();
+    EXPECT_EQ(CountedDeferring::seen, (std::vector<int> {100, 101, 1, 2, 3, 4, 5}));
+    CountedDeferring::seen.clear();
+
+    // the posted ones were deferred too; the queue keeps the order in which they were all seen
+    context.transit<CountedDiscarding>();
+    EXPECT_EQ(CountedDiscarding::seen, (std::vector<int> {100, 101, 1, 2, 3, 4, 5}));
+    CountedDiscarding::seen.clear();
+
+    context.transit<CountedDiscarding>();
+    EXPECT_TRUE(CountedDiscarding::seen.empty());
+}
+
+namespace {
+
+/// Throws on events with a negative id, discards the others.
+struct CountedThrowing : BaseState<ICountedState> {
+    CountedThrowing()
+        : BaseState<ICountedState>("CountedThrowing")
+    {
+    }
+    ProcessResult react(const EvCounted &ev) override
+    {
+        seen.push_back(ev.id);
+        if (ev.id < 0) {
+            throw std::runtime_error("negative id");
+        }
+        return discard_event();
+    }
+    static inline std::vector<int> seen;
+};
+
+/// On the event 1 posts the event 10, makes a transition through the context and goes on after it.
+struct CountedReentering : BaseState<ICountedState> {
+    static constexpr int AFTER_TRANSITION = -1;
+
+    CountedReentering()
+        : BaseState<ICountedState>("CountedReentering")
+    {
+    }
+    ProcessResult react(const EvCounted &ev) override
+    {
+        seen.push_back(ev.id);
+        if (ev.id != 1) {
+            return ProcessResult::DiscardedEvent;
+        }
+        auto *ctx = context<BaseContext<ICountedState>>();
+        EvCounted posted;
+        posted.id = 10;
+        ctx->post_event(posted);
+        ctx->transit<CountedReentering>(); // this state is gone after it
+        seen.push_back(AFTER_TRANSITION);
+        return ProcessResult::DiscardedEvent;
+    }
+    static inline std::vector<int> seen;
+};
+
+} // namespace
+
+// An exception thrown by the reaction of a queued event goes to the caller. That event is lost, the
+// events behind it stay queued, and the context works as before (many times in a row, too).
+TEST(BaseContextTests, exception_in_a_queued_reaction_leaves_the_context_usable)
+{
+    BaseContext<ICountedState> context;
+    context.transit<CountedThrowing>();
+
+    for (int round = 0; round < 100; ++round) {
+        CountedThrowing::seen.clear();
+        for (const int id : {1, -1, 2, 3}) {
+            EvCounted ev;
+            ev.id = id;
+            context.post_event(ev);
+        }
+
+        EXPECT_THROW(context.transit<CountedThrowing>(), std::runtime_error);
+        EXPECT_EQ(CountedThrowing::seen, (std::vector<int> {1, -1}));
+
+        context.transit<CountedThrowing>();
+        EXPECT_EQ(CountedThrowing::seen, (std::vector<int> {1, -1, 2, 3}));
+    }
+}
+
+// A queued reaction that makes a transition through the context and goes on: the queue is processed
+// inside that call, before the reaction continues.
+TEST(BaseContextTests, transition_made_by_a_queued_reaction_processes_the_queue_at_once)
+{
+    BaseContext<ICountedState> context;
+    for (const int id : {1, 2, 3}) {
+        EvCounted ev;
+        ev.id = id;
+        context.post_event(ev);
+    }
+    CountedReentering::seen.clear();
+
+    context.transit<CountedReentering>();
+
+    EXPECT_EQ(CountedReentering::seen, (std::vector<int> {1, 10, 2, 3, CountedReentering::AFTER_TRANSITION}));
 }

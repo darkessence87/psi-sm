@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <iterator>
@@ -8,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #ifdef PSI_LOGGER
 #include "psi/logger/Logger.h"
@@ -21,6 +23,19 @@
         std::cout << os.str() << std::endl;                                                                            \
     } while (0)
 #define LOG_TRACE(x) LOG_TRACE_STATIC(x)
+#endif
+
+/// @brief Writes the line about a transition: a TRACE record of psi-logger, or a line in std::cout
+/// without it. It is the most expensive part of a transition. A program that does not need the line
+/// defines PSI_SM_TRACE(x) as empty before this header (or as its own way of writing it).
+#ifndef PSI_SM_TRACE
+#define PSI_SM_TRACE(x) LOG_TRACE(x)
+#endif
+
+/// @brief How deep the processing of the queue may be called from the reactions it runs itself (see
+/// BaseContext::process_queue()); not less than 1.
+#ifndef PSI_SM_MAX_NESTED_PASSES
+#define PSI_SM_MAX_NESTED_PASSES 32
 #endif
 
 #include "BaseState.h"
@@ -76,7 +91,9 @@ public:
             break;
 
         case ProcessResult::DeferredEvent:
-            m_deferred.emplace_back([this, ev]() {
+            // 'ev = ev': a plain copy capture of a const reference is a const member, which is
+            // copied once more (not moved) when the function object takes the lambda in
+            m_deferred.emplace_back([this, ev = ev]() {
                 // LOG_TRACE("[" << m_state->name() << "] process deferred " << tools::objName(ev) << ". Queue size: " << queueSize());
                 return process_event_impl(ev);
             });
@@ -89,7 +106,7 @@ public:
             break;
 
         case ProcessResult::PostedEvent:
-            m_posted.emplace_back([this, ev]() {
+            m_posted.emplace_back([this, ev = ev]() {
                 // LOG_TRACE("[" << m_state->name() << "] process posted " << tools::objName(ev) << ". Queue size: " << queueSize());
                 return process_event_impl(ev);
             });
@@ -119,7 +136,7 @@ public:
     {
         std::lock_guard<std::recursive_mutex> lock(m_mutex);
 
-        m_posted.emplace_back([this, ev]() {
+        m_posted.emplace_back([this, ev = ev]() {
             // LOG_TRACE("[" << m_state->name() << "] process posted " << tools::objName(ev) << ". Queue size: " << queueSize());
             return process_event_impl(ev);
         });
@@ -163,12 +180,11 @@ protected:
         IBaseState *st = new NewState();
         st->m_context = this;
 
-        const auto newSt = st->name();
+        // the names are only read here: no copies of them
         if (m_state) {
-            const auto oldSt = m_state->name();
-            LOG_TRACE("[" << oldSt << "] => [" << newSt << "] transition");
+            PSI_SM_TRACE("[" << m_state->name() << "] => [" << st->name() << "] transition");
         } else {
-            LOG_TRACE("[" << newSt << "] Initialize state");
+            PSI_SM_TRACE("[" << st->name() << "] Initialize state");
         }
 
         m_state.reset(st);
@@ -195,70 +211,158 @@ protected:
      * Posted events are processed first, then deferred.
      * Any posted event or state change re-starts the processing.
      * Deferred events are processed only once per cycle in a context of single state.
+     *
+     * A call made while the queue is being processed (a queued event makes a transition, and the
+     * transition asks for the queue) is processed inside the first one, as deep as
+     * MAX_NESTED_PASSES. Deeper than that it is not started: it is counted, and takes place as
+     * soon as the reaction that made it returns, before the result of that reaction is looked at.
+     * For a reaction that ends with its transition this gives the same order as a nested call,
+     * without its depth: thousands of queued events that each make a transition used to overflow
+     * the stack.
      */
     virtual void process_queue()
     {
         // LOG_TRACE("m_posted: " << m_posted.size() << ", m_deferred: " << m_deferred.size()
         //                        << ", m_queue: " << m_queue.size());
 
-        // Moved, not copied: each queued Func holds a copy of its event, so copying the queues
-        // copied every pending event (a heap allocation each, for events with strings etc.).
-        m_queue.insert(m_queue.begin(), std::make_move_iterator(m_posted.begin()), std::make_move_iterator(m_posted.end()));
-        m_posted.clear();
-
-        m_queue.insert(m_queue.end(), std::make_move_iterator(m_deferred.begin()), std::make_move_iterator(m_deferred.end()));
-        m_deferred.clear();
-
-        if (m_queue.empty()) {
+        if (m_nestedPasses >= MAX_NESTED_PASSES) {
+            ++m_pendingPasses; // too deep to go into: done when the reaction that asked returns
             return;
         }
 
-        bool transitionFound = false;
-        while (!m_queue.empty()) {
-            auto fn = std::move(m_queue.front());
-            m_queue.pop_front();
-
-            auto rs = fn();
-
-            switch (rs) {
-            case ProcessResult::DeferredEvent:
-                m_deferred.emplace_back(std::move(fn));
-                // LOG_TRACE("[" << m_state->name() << "] re-defer event. Queue size: " << queueSize());
-                break;
-
-            case ProcessResult::TransitState:
-                transitionFound = true;
-                break;
-
-            case ProcessResult::PostedEvent:
-                m_posted.emplace_back(std::move(fn));
-                // LOG_TRACE("[" << m_state->name() << "] post event. Queue size: " << queueSize());
-                transitionFound = true;
-                break;
-
-            case ProcessResult::DiscardedEvent:
-                // LOG_TRACE("[" << m_state->name() << "] discard event. Queue size: " << queueSize());
-                break;
-
-            case ProcessResult::UnknownState:
-            case ProcessResult::UnknownContext:
-            case ProcessResult::UnconsumedEvent:
-                break;
-            }
-
-            if (transitionFound) {
-                break;
-            }
+        if (m_posted.empty() && m_deferred.empty() && m_queue.empty()) {
+            return; // the usual case: a transition with nothing queued
         }
 
-        if (transitionFound) {
-            process_queue();
+        // Leaves this level of processing; if a reaction throws, the events it put aside are dropped.
+        struct Processing {
+            explicit Processing(BaseContext &context)
+                : m_context(context)
+                , m_base(context.m_suspended.size())
+            {
+                ++m_context.m_nestedPasses;
+            }
+            ~Processing()
+            {
+                --m_context.m_nestedPasses;
+                m_context.m_pendingPasses = 0;
+                auto &suspended = m_context.m_suspended;
+                suspended.erase(suspended.begin() + static_cast<std::ptrdiff_t>(m_base), suspended.end());
+            }
+            BaseContext &m_context;
+            const size_t m_base; // the events put aside by this level are above it
+        } processing(*this);
+
+        // One pass: the queue is put together and its events are processed until it is empty or one
+        // of them changes the state (then the next pass starts). An event whose reaction asked for
+        // the queue is put aside with its result: the passes it asked for come first.
+        bool startPass = true;
+        while (true) {
+            if (startPass) {
+                collect_queue();
+                startPass = false;
+            }
+
+            if (!m_queue.empty()) {
+                auto fn = std::move(m_queue.front());
+                m_queue.pop_front();
+
+                m_pendingPasses = 0;
+                const auto rs = fn();
+                if (m_pendingPasses > 0) {
+                    m_suspended.push_back(Suspended {std::move(fn), rs, m_pendingPasses - 1});
+                    startPass = true;
+                    continue;
+                }
+
+                startPass = apply_result(rs, fn);
+                continue;
+            }
+
+            // the pass is over
+            if (m_suspended.size() == processing.m_base) {
+                break;
+            }
+            auto &top = m_suspended.back();
+            if (top.passes > 0) {
+                --top.passes;
+                startPass = true;
+                continue;
+            }
+            auto suspended = std::move(top);
+            m_suspended.pop_back();
+            startPass = apply_result(suspended.rs, suspended.fn);
         }
+    }
+
+    /**
+     * @brief Puts the queue together: the posted events, what was left in it, the deferred events.
+     */
+    void collect_queue()
+    {
+        if (m_queue.empty() && m_posted.empty()) {
+            // only deferred events: the queues change places, nothing is moved or allocated
+            m_queue.swap(m_deferred);
+        } else if (m_queue.empty() && m_deferred.empty()) {
+            m_queue.swap(m_posted);
+        } else {
+            // Moved, not copied: each queued Func holds a copy of its event, so copying the queues
+            // copied every pending event (a heap allocation each, for events with strings etc.).
+            m_queue.insert(m_queue.begin(), std::make_move_iterator(m_posted.begin()), std::make_move_iterator(m_posted.end()));
+            drain(m_posted);
+
+            m_queue.insert(m_queue.end(), std::make_move_iterator(m_deferred.begin()), std::make_move_iterator(m_deferred.end()));
+            drain(m_deferred);
+        }
+    }
+
+    /**
+     * @brief Does what the reaction of a queued event asked for.
+     *
+     * @param rs result of the reaction
+     * @param fn the queued event, moved to the queue it has to wait in
+     * @return true if the queue has to be put together and processed anew
+     */
+    bool apply_result(ProcessResult rs, Func &fn)
+    {
+        switch (rs) {
+        case ProcessResult::DeferredEvent:
+            m_deferred.emplace_back(std::move(fn));
+            // LOG_TRACE("[" << m_state->name() << "] re-defer event. Queue size: " << queueSize());
+            return false;
+
+        case ProcessResult::TransitState:
+            return true;
+
+        case ProcessResult::PostedEvent:
+            m_posted.emplace_back(std::move(fn));
+            // LOG_TRACE("[" << m_state->name() << "] post event. Queue size: " << queueSize());
+            return true;
+
+        case ProcessResult::DiscardedEvent:
+            // LOG_TRACE("[" << m_state->name() << "] discard event. Queue size: " << queueSize());
+            return false;
+
+        case ProcessResult::UnknownState:
+        case ProcessResult::UnknownContext:
+        case ProcessResult::UnconsumedEvent:
+            return false;
+        }
+        return false;
     }
 
     size_t queueSize() const
     {
         return m_deferred.size() + m_posted.size() + m_queue.size();
+    }
+
+    /// @brief Empties a queue of moved-from entries. Unlike clear() it keeps the memory of the
+    /// queue where the library allows that, so the next events do not allocate it again.
+    static void drain(std::deque<Func> &queue)
+    {
+        while (!queue.empty()) {
+            queue.pop_back();
+        }
     }
 
 protected:
@@ -278,6 +382,26 @@ protected:
     std::deque<Func> m_queue;
 
 private:
+    /// @brief A queued event whose reaction asked for the queue to be processed.
+    struct Suspended {
+        Func fn;          ///< the event
+        ProcessResult rs; ///< what its reaction returned
+        size_t passes;    ///< how many more times it asked
+    };
+
+    /// @brief How deep process_queue() may be called from the reactions it runs itself. Deeper calls
+    /// are put off until the reaction returns (see process_queue()).
+    static constexpr size_t MAX_NESTED_PASSES = PSI_SM_MAX_NESTED_PASSES;
+
+    /// @brief how many calls of process_queue() are running, one inside the other
+    size_t m_nestedPasses = 0;
+
+    /// @brief calls of process_queue() that were put off by the reaction that is running
+    size_t m_pendingPasses = 0;
+
+    /// @brief events put aside until the passes their reactions asked for are over
+    std::vector<Suspended> m_suspended;
+
     // BaseContext(const BaseContext &) = delete;
     BaseContext &operator=(const BaseContext &) = delete;
 };

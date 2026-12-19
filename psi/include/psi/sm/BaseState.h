@@ -3,6 +3,9 @@
 
 #include "ProcessResult.h"
 
+#include <string>
+#include <utility>
+
 namespace psi::sm {
 
 template <typename T>
@@ -33,8 +36,8 @@ protected:
      * 
      * @param name name of state
      */
-    BaseState(const std::string &name)
-        : m_name(name)
+    BaseState(std::string name)
+        : m_name(std::move(name))
         , m_context(nullptr)
     {
     }
